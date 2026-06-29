@@ -32,7 +32,14 @@ Example (Server Mode):
     client.put_kv("key", b"value")
 """
 
-__version__ = "0.5.6"
+__version__ = "0.8.1"
+
+# Version of the bundled/target SochDB native engine (Rust core: libsochdb_storage
+# / libsochdb_index). This is intentionally distinct from __version__ above, which
+# is the Python package's own SemVer line. The native lib exposes no version
+# symbol, so this is bumped at release; surface it in bug reports / telemetry so a
+# "0.6.3" package isn't mistaken for an old engine when it actually loads 2.x.
+__core_version__ = "2.0.12"
 
 # Embedded mode (FFI)
 from .database import Database, Transaction, IsolationLevel
@@ -67,9 +74,36 @@ from .queue import (
 )
 
 # Server mode (gRPC/IPC)
-from .grpc_client import SochDBClient, SearchResult, Document, GraphNode, GraphEdge, TemporalEdge
+from .grpc_client import (
+    SochDBClient,
+    SearchResult,
+    Document,
+    GraphNode,
+    GraphEdge,
+    TemporalEdge,
+    ContextSectionResult,
+    ContextQueryResult,
+    EpisodeWriteResult,
+)
+from .memory import (
+    AgentMemory,
+    AgentMemoryConfig,
+    ContextSectionType,
+    QueryLanes,
+    build_search_section,
+    build_ingest_section,
+    create_agent_memory,
+)
 from .ipc_client import IpcClient
 from .studio import StudioAPIError, StudioClient, StudioEventIngestResult
+from .integrations import (
+    SochDBKnowledgeHit,
+    SochDBKnowledgeStore,
+    SochDBRememberTool,
+    SochDBSearchTool,
+    create_crewai_tools,
+    crewai_available,
+)
 
 # Format utilities
 from .format import (
@@ -119,6 +153,7 @@ GrpcClient = SochDBClient
 __all__ = [
     # Version
     "__version__",
+    "__core_version__",
     
     # Embedded mode (FFI)
     "Database",
@@ -157,6 +192,12 @@ __all__ = [
     "StudioClient",
     "StudioAPIError",
     "StudioEventIngestResult",
+    "SochDBKnowledgeHit",
+    "SochDBKnowledgeStore",
+    "SochDBSearchTool",
+    "SochDBRememberTool",
+    "create_crewai_tools",
+    "crewai_available",
     
     # Format utilities
     "WireFormat",
@@ -170,6 +211,17 @@ __all__ = [
     "Document",
     "GraphNode",
     "GraphEdge",
+    "TemporalEdge",
+    "ContextSectionResult",
+    "ContextQueryResult",
+    "EpisodeWriteResult",
+    "AgentMemory",
+    "AgentMemoryConfig",
+    "ContextSectionType",
+    "QueryLanes",
+    "build_search_section",
+    "build_ingest_section",
+    "create_agent_memory",
     "Query",
     "SQLQueryResult",
     

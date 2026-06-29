@@ -11,6 +11,12 @@ Choose the deployment mode that fits your needs.
 pip install sochdb
 ```
 
+Optional framework integration:
+
+```bash
+pip install "sochdb[crewai]"
+```
+
 Or from source:
 ```bash
 cd sochdb-python-sdk
@@ -70,6 +76,47 @@ pip install -e .
 
 ---
 
+### CrewAI Integration
+
+The Python SDK includes an optional CrewAI integration layer for SochDB-backed
+knowledge search and memory writes.
+
+Available helpers:
+
+- `SochDBKnowledgeStore`
+- `create_crewai_tools(...)`
+- `SochDBKnowledgeStore.from_collection(...)` for embedded mode
+- `SochDBKnowledgeStore.from_client(...)` for gRPC / hosted mode
+
+Example:
+
+```python
+from sochdb import Database, Namespace, SochDBKnowledgeStore, create_crewai_tools
+
+def embed(texts):
+    ...
+
+db = Database.open("./crewai_demo")
+ns = Namespace(db, "crew")
+collection = ns.create_collection("knowledge", dimension=384)
+
+store = SochDBKnowledgeStore.from_collection(collection, embedder=embed)
+store.add_texts(
+    ["SochDB supports embedded and gRPC modes."],
+    metadatas=[{"topic": "architecture"}],
+    ids=["arch-1"],
+)
+
+search_tool, remember_tool = create_crewai_tools(store, top_k=3)
+```
+
+See `examples/28_crewai_knowledge_tools.py` for a complete example.
+See `examples/29_crewai_remote_tools.py` for the hosted/gRPC variant.
+The remote example also supports `SOCHDB_CREWAI_SKIP_KICKOFF=1` to smoke-test
+remote storage and retrieval without LLM credentials.
+
+---
+
 # SochDB Python SDK Documentation
 
 LLM-Optimized Embedded Database with Native Vector Search
@@ -94,7 +141,7 @@ LLM-Optimized Embedded Database with Native Vector Search
 11. [Namespaces & Collections](#11-namespaces--collections)
 12. [Priority Queues](#12-priority-queues)
 13. [Vector Search](#13-vector-search)
-14. [Hybrid Search (Vector + BM25)](#14-hybrid-search-vector--bm25)
+14. [Hybrid Search (Vector + BM25 / grep)](#14-hybrid-search-vector--bm25--grep)
 15. [Graph Operations](#15-graph-operations)
 16. [Temporal Graph (Time-Travel)](#16-temporal-graph-time-travel)
 17. [Semantic Cache](#17-semantic-cache)
@@ -128,6 +175,8 @@ LLM-Optimized Embedded Database with Native Vector Search
 ## 1. Quick Start
 
 ### Concurrent Embedded Mode
+
+```python
 db = Database.open_concurrent("./app_data")
 
 # Reads are lock-free and can run in parallel (~100ns)
@@ -446,7 +495,7 @@ db.close()
 - **Key-Value**: Fast reads/writes with `get`/`put`/`delete`
 - **Transactions**: ACID with SSI isolation
 - **Vector Search**: HNSW-based semantic search
-- **Hybrid Search**: Combine vectors with BM25 keyword search
+- **Hybrid Search**: Combine vectors with BM25 or grep keyword search
 - **Graph**: Build and traverse knowledge graphs
 - **LLM-Optimized**: TOON format uses 40-60% fewer tokens than JSON
 
@@ -1595,8 +1644,9 @@ collection = ns.collection("documents")
 | `insert_batch(ids, vectors, metadatas)` | Bulk insert | Batch insert |
 | `search(SearchRequest)` | Advanced search | Full control |
 | `vector_search(vector, k, filter)` | Vector similarity | Convenience method |
-| `keyword_search(query, k, filter)` | BM25 search | Text search |
-| `hybrid_search(vector, text_query, k, alpha)` | Vector + BM25 | Combined search |
+| `keyword_search(query, k, filter)` | BM25 search | Relevance-ranked text search |
+| `grep_search(query, k, filter)` | Substring AND-match | Exact-term / id / code lookups |
+| `hybrid_search(vector, text_query, k, alpha, keyword_mode)` | Vector + BM25/grep | Combined search |
 
 ### Adding Documents
 
@@ -1765,9 +1815,26 @@ config = CollectionConfig(
 
 ---
 
-## 14. Hybrid Search (Vector + BM25)
+## 14. Hybrid Search (Vector + BM25 / grep)
 
-Combine vector similarity with keyword matching for best results.
+Combine vector similarity with keyword matching for best results. The keyword
+leg supports two algorithms, selectable via `keyword_mode`:
+
+| `keyword_mode` | Algorithm | Best for |
+|----------------|-----------|----------|
+| `"bm25"` (default) | BM25 relevance ranking (IDF/TF), native Rust FFI | Natural-language search where wording varies |
+| `"grep"` | Case-insensitive substring AND-match (every term must appear), in-memory scan | Exact-term / id / code lookups, latency-critical paths |
+
+Both fuse with the HNSW vector leg using Reciprocal Rank Fusion (RRF), giving
+you **BM25 + HNSW** or **grep + HNSW**.
+
+> **Performance note:** the `grep` leg scans the collection's in-memory
+> content/metadata store (no FFI round-trip, no vector payload parsing), so it is
+> typically much faster than the BM25 leg. In a real 360 evaluation (Ollama
+> `nomic-embed-text` embeddings + LLM-judged relevance), **grep + HNSW matched
+> BM25 + HNSW on recall and nDCG while being ~50x faster**, because the shared
+> HNSW leg already handles paraphrase queries. Prefer BM25 + HNSW when the
+> keyword leg must rank inflected/partial lexical overlap on its own.
 
 ### Enable Hybrid Search
 
@@ -1813,15 +1880,42 @@ results = collection.keyword_search(
 )
 ```
 
+### grep Search (Substring AND-Match Only)
+
+```python
+# Every whitespace-separated term must appear as a substring of the
+# document's content or string metadata (case-insensitive). Ranked by
+# total term occurrences. Fast, model-free, precision-oriented.
+results = collection.grep_search(
+    query="machine learning",
+    k=10,
+    filter={"category": "tech"}
+)
+```
+
 ### Hybrid Search (Vector + BM25)
 
 ```python
-# Combine vector and keyword search
+# Combine vector and keyword search (BM25 keyword leg — the default)
 results = collection.hybrid_search(
     vector=[0.1, 0.2, ...],        # Query embedding
     text_query="machine learning",  # Keyword query
     k=10,
     alpha=0.7,  # 0.0 = pure keyword, 1.0 = pure vector, 0.5 = balanced
+    filter={"category": "tech"}
+)
+```
+
+### Hybrid Search (Vector + grep)
+
+```python
+# Same RRF fusion, but the keyword leg is a fast substring AND-match
+results = collection.hybrid_search(
+    vector=[0.1, 0.2, ...],
+    text_query="machine learning",
+    k=10,
+    alpha=0.5,
+    keyword_mode="grep",            # "bm25" (default) or "grep"
     filter={"category": "tech"}
 )
 ```
@@ -1834,6 +1928,7 @@ request = SearchRequest(
     text_query="machine learning",
     k=10,
     alpha=0.7,                      # Blend factor
+    keyword_mode="bm25",            # "bm25" (relevance ranking) or "grep" (substring AND-match)
     rrf_k=60.0,                     # RRF k parameter (Reciprocal Rank Fusion)
     filter={"category": "tech"},
     aggregate="max",                # max | mean | first (for multi-vector docs)
@@ -3564,27 +3659,47 @@ results = client.search_collection(
 )
 ```
 
-### Context Service (Server Mode)
+### Context Service & Agent Memory (Server Mode)
+
+The gRPC `ContextService` backs **sochdb-memory**: write-time lexical recall, async vector enrichment, and exact-BPE context assembly.
 
 ```python
-# Query context for LLM
-context = client.query_context(
+from sochdb import SochDBClient, QueryLanes, create_agent_memory
+
+client = SochDBClient("localhost:50051")
+memory = create_agent_memory(client, namespace="agent-42", token_limit=4096)
+
+# Preferred ingest path (lexical index immediate, vector enrich async)
+result = memory.write_episode(
+    "Caroline went to the LGBTQ support group.",
+    metadata={"speaker": "Caroline"},
+)
+print(result.episode_id, result.lexical_indexed, result.enrichment_queued)
+
+# Retrieval lanes: lexical | three_lane | hybrid
+ctx = memory.search("LGBTQ support group", lanes=QueryLanes.THREE_LANE)
+print(ctx.context)
+print(f"Tokens used: {ctx.total_tokens}")
+
+# Low-level ContextService access
+from sochdb.memory import build_search_section, ContextSectionType
+
+result = client.query_context(
     session_id="session_123",
     sections=[
-        {"name": "system", "priority": 0, "type": "literal", 
-         "content": "You are a helpful assistant."},
-        {"name": "history", "priority": 1, "type": "recent", 
-         "table": "messages", "top_k": 10},
-        {"name": "knowledge", "priority": 2, "type": "search", 
-         "collection": "documents", "embedding": [...], "top_k": 5}
+        build_search_section("support group", lanes=QueryLanes.LEXICAL, namespace="agent-42"),
     ],
     token_limit=4096,
-    format="toon"
+    format="markdown",
 )
+print(result.context, result.total_tokens)
 
-print(context.text)
-print(f"Tokens used: {context.token_count}")
+tokens = client.estimate_tokens(result.context)
+formatted = client.format_context(result.context, format="toon")
 ```
+
+**SEARCH section options:** `lanes=lexical|three_lane|hybrid`, `namespace`  
+**GET section options:** `episode_text` (legacy ingest), `doc_id`
 
 ---
 

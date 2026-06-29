@@ -1751,10 +1751,19 @@ class Database:
     
     def __enter__(self) -> "Database":
         return self
-    
+
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
         self.close()
-    
+
+    def __del__(self) -> None:
+        # Best-effort release of the single-writer lock if the caller never
+        # called close()/used a context manager (notebooks, scripts, wrappers
+        # that store self._db). close() is idempotent; must never raise in GC.
+        try:
+            self.close()
+        except Exception:
+            pass
+
     # =========================================================================
     # Key-Value API (auto-commit)
     # =========================================================================
@@ -3485,7 +3494,7 @@ class Database:
     # Vector Index Operations (convenience methods)
     # =========================================================================
     
-    def create_index(self, name: str, dimension: int, max_connections: int = 16, ef_construction: int = 200):
+    def create_index(self, name: str, dimension: int, max_connections: int = 32, ef_construction: int = 256):
         """
         Create a vector index (HNSW).
         
@@ -3495,8 +3504,8 @@ class Database:
         Args:
             name: Index name
             dimension: Vector dimension
-            max_connections: HNSW max_connections parameter (connections per layer, default=16)
-            ef_construction: HNSW ef_construction parameter (default=200)
+            max_connections: HNSW max_connections parameter (connections per layer, default=32)
+            ef_construction: HNSW ef_construction parameter (default=256)
         
         Example:
             db.create_index('embeddings', 384)
@@ -3547,8 +3556,8 @@ class Database:
             metadata = json.loads(metadata_bytes.decode())
             index = VectorIndex(
                 metadata['dimension'],
-                max_connections=metadata.get('max_connections', 16),
-                ef_construction=metadata.get('ef_construction', 200)
+                max_connections=metadata.get('max_connections', 32),
+                ef_construction=metadata.get('ef_construction', 256)
             )
             self._vector_indices[index_name] = index
         
@@ -3588,8 +3597,8 @@ class Database:
             metadata = json.loads(metadata_bytes.decode())
             index = VectorIndex(
                 metadata['dimension'],
-                max_connections=metadata.get('max_connections', 16),
-                ef_construction=metadata.get('ef_construction', 200)
+                max_connections=metadata.get('max_connections', 32),
+                ef_construction=metadata.get('ef_construction', 256)
             )
             self._vector_indices[index_name] = index
         

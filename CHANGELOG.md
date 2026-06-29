@@ -5,6 +5,112 @@ All notable changes to the SochDB Python SDK will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.1] - 2026-06-24
+
+### Changed
+
+- **Bundles the SochDB 2.0.12 native engine** (`__core_version__` 2.0.11 → 2.0.12),
+  which adds parent/view metadata, parent-aware grouped search, and carries the
+  fastembed semantic embedder + the high-dim recall/optimize work. No SDK API
+  changes; pure engine bump.
+
+## [0.8.0] - 2026-06-21
+
+### Added
+
+- **`Collection.optimize()` and `VectorIndex.optimize()`** — finalize a vector
+  index for maximum recall after a bulk load. Runs the engine's exact layer-0
+  rebuild (NN-descent + exact-f32 rerank) and connectivity repair, lifting recall
+  toward exact-kNN quality, which is most noticeable at high dimension where the
+  as-built HNSW graph can fall a few points short. Call once after bulk insert;
+  it's a no-op above the engine's exact-rebuild scale cap, serialized against
+  concurrent inserts, and (on `Collection`) rebuilds the index from KV first if
+  the collection was just reopened. Bundles native engine **2.0.11**
+  (`__core_version__` 2.0.10 → 2.0.11), which adds the `hnsw_optimize` C FFI
+  export this binds to. Regression test in `tests/test_optimize.py`.
+
+## [0.7.1] - 2026-06-21
+
+### Fixed
+
+- **`persist_directory` collections were not searchable after reopening.** Vector
+  search returned 0 results once a process reopened a persisted collection, even
+  though the data was intact (`count()` and `get_by_ids()` worked). Root cause:
+  the in-memory HNSW was rebuilt only from a numpy snapshot that was never written
+  (`_persist_vectors_snapshot` had no callers), so the lazy reload always found
+  nothing. The reload path now falls back to rebuilding the HNSW from the
+  KV-persisted vectors — which are written transactionally on every insert, so the
+  rebuild is crash-safe and does not depend on `close()` being called. Vector,
+  filtered, and keyword search all work again across sessions. Added regression
+  tests (`tests/test_persist_reload.py`).
+  - Note: collections created with `persist_vector_in_kv=False` store vectors only
+    in the (currently unwritten) snapshot, so they remain non-reloadable; use the
+    default `persist_vector_in_kv=True` when you need cross-session vector search.
+
+## [0.7.0] - 2026-06-21
+
+### Changed
+
+- **Bundles the SochDB 2.0.10 native engine** (`__core_version__` 2.0.9 → 2.0.10),
+  which brings substantial vector-search correctness and performance fixes:
+  - High-dimensional recall is no longer a build-seed coin flip — `optimize()`
+    repairs HNSW graph fragmentation (orphans → 0, recall@10 ≈ 0.994–1.0).
+  - `optimize()` is **2.4–7.1× faster** at high dimension via a sub-quadratic
+    NN-descent rebuild (e.g. dim 3072 euclidean 80.6s → 11.3s) with recall held.
+  - Search returns **correct lower-is-better distances** for every metric
+    (cosine `1 - similarity`, euclidean true `sqrt(Σ diff²)`, dot `-dot`), fixing
+    a cosine result-ordering bug and squared-L2 distance values.
+  - Vector IDs use a checked `u128 → u64` conversion (no silent truncation).
+
+
+
+### Added
+
+- **Agent memory release** — consolidates the `sochdb.memory.agent_memory` API
+  (`AgentMemory`, `QueryLanes`, `build_search_section`, `build_ingest_section`,
+  `create_agent_memory`) and the `ContextService` client methods
+  (`write_episode`, `estimate_tokens`, `format_context`) backed by regenerated
+  gRPC stubs that include `WriteEpisode`.
+- **Example:** `examples/30_agent_memory.py`
+- **`as_of` point-in-time search** carried over from 0.5.9.
+
+## [0.5.9] - 2026-06-10
+
+### Added
+
+- **`as_of` point-in-time search** — `AgentMemory.search(as_of=<unix_ms>)` and
+  `build_search_section(..., as_of=...)` pass bi-temporal query time via SEARCH
+  section options to `ContextService` / `sochdb-memory`.
+
+### Tests
+
+- `tests/test_asof_integration.py` — gRPC integration (skipped if server down)
+
+## [0.5.8] - 2026-06-10
+
+### Added
+
+- **Agent memory API** (`sochdb.memory.agent_memory`, exported from `sochdb`):
+  - `AgentMemory` — high-level wrapper for `ContextService` + sochdb-memory backend
+  - `QueryLanes` — `lexical`, `three_lane`, `hybrid`, `bm25`, `trigram`
+  - `build_search_section`, `build_ingest_section`, `create_agent_memory`
+
+- **ContextService gRPC client methods** on `SochDBClient`:
+  - `write_episode` — preferred episode ingest (lexical index + async vector enrich)
+  - `estimate_tokens` — exact BPE token count
+  - `format_context` — toon/json/markdown/text formatting
+
+- **Response dataclasses:** `ContextQueryResult`, `ContextSectionResult`, `EpisodeWriteResult`
+
+- **Example:** `examples/30_agent_memory.py`
+
+- **Proto sync:** `proto/sochdb.proto` aligned with main repo; `scripts/generate_proto.sh` for stub regeneration
+
+### Changed
+
+- **`query_context` return type** — now returns `ContextQueryResult` instead of `str`. Use `.context` for the assembled string.
+- **`query_context` parameters** — added `format` and `include_schema`; sections support `options` dict (`lanes`, `namespace`, `episode_text`, `doc_id`, …)
+
 ## [0.5.5] - 2026-02-21
 
 ### Fixed

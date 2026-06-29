@@ -33,6 +33,27 @@ from __future__ import annotations
 
 import json
 from contextlib import contextmanager
+
+# Fast JSON serialization for the durable doc-write hot path. Each persisted doc
+# embeds the full vector; stdlib json formats every float as a string (~0.15ms per
+# 768-d vector -> ~1.5s per 10k batch, the dominant insert overhead). orjson emits
+# the SAME valid JSON ~15x faster, so the Rust FFI BM25 reader (serde_json) is
+# unaffected. Soft dependency: fall back to stdlib json when orjson is unavailable.
+try:
+    import orjson as _orjson
+
+    def _dumps_bytes(obj) -> bytes:
+        return _orjson.dumps(obj, option=_orjson.OPT_SERIALIZE_NUMPY)
+
+    def _loads(data: bytes):
+        # orjson parses bytes directly (no .decode()), ~2-3x faster than stdlib.
+        return _orjson.loads(data)
+except ImportError:  # pragma: no cover - orjson is an optional accelerator
+    def _dumps_bytes(obj) -> bytes:
+        return json.dumps(obj).encode()
+
+    def _loads(data: bytes):
+        return json.loads(data)
 from dataclasses import dataclass, field
 from typing import (
     TYPE_CHECKING,
@@ -136,15 +157,28 @@ class CollectionConfig:
     dimension: Optional[int] = None  # None = auto-infer from first vector
     metric: DistanceMetric = DistanceMetric.COSINE
     
-    # Index parameters
-    m: int = 16                      # HNSW M parameter
-    ef_construction: int = 100       # HNSW ef_construction
+    # Index parameters — defaults match the engine's HnswConfig::default()
+    # (m=32, ef_construction=256) so a collection built without explicit tuning
+    # reaches 95+ recall@10 (measured: Cohere-1M 768d cosine = 0.972). The old
+    # m=16/efc=100 defaults built cheap graphs that capped recall near 0.90.
+    m: int = 32                      # HNSW M parameter (max_connections)
+    ef_construction: int = 256       # HNSW ef_construction
     quantization: QuantizationType = QuantizationType.NONE
     
     # Optional features
     enable_hybrid_search: bool = False  # Enable BM25 + vector search
     content_field: Optional[str] = None # Field to index for BM25
-    
+
+    # When True (default) each document's raw embedding is also written into its
+    # durable KV doc. That copy is what the cold FFI vector-search path and the
+    # Chroma-compat getters read back. Set False to shrink KV docs and speed up
+    # inserts when you only ever query in-session — the HNSW graph and the .npy
+    # snapshot still retain the vectors, so same-session search is unaffected.
+    # CAVEAT: with False, a cold restart that cannot reload the .npy snapshot has
+    # no vector source for the FFI-fallback search and will return empty results.
+    # Keep the default (True) unless you never rely on cross-restart vector search.
+    persist_vector_in_kv: bool = True
+
     def __post_init__(self):
         # Coerce string metric to DistanceMetric enum
         if isinstance(self.metric, str):
@@ -167,6 +201,7 @@ class CollectionConfig:
             "quantization": self.quantization.value,
             "enable_hybrid_search": self.enable_hybrid_search,
             "content_field": self.content_field,
+            "persist_vector_in_kv": self.persist_vector_in_kv,
         }
     
     @classmethod
@@ -184,11 +219,12 @@ class CollectionConfig:
             name=coll_name,
             dimension=data.get("dimension"),  # Can be None
             metric=DistanceMetric(raw_metric),
-            m=data.get("m", 16),
-            ef_construction=data.get("ef_construction", 100),
+            m=data.get("m", 32),
+            ef_construction=data.get("ef_construction", 256),
             quantization=QuantizationType(data.get("quantization", "none")),
             enable_hybrid_search=data.get("enable_hybrid_search", False),
             content_field=data.get("content_field"),
+            persist_vector_in_kv=data.get("persist_vector_in_kv", True),
         )
 
 
@@ -235,6 +271,11 @@ class SearchRequest:
     # Hybrid search weights
     alpha: float = 0.5  # 0.0 = pure keyword, 1.0 = pure vector
     rrf_k: float = 60.0  # RRF k parameter
+
+    # Keyword leg algorithm for keyword/hybrid search:
+    #   "bm25" - BM25 relevance ranking (default, native FFI when available)
+    #   "grep" - case-insensitive substring AND-match (all query terms must appear)
+    keyword_mode: str = "bm25"
     
     # Multi-vector aggregation
     aggregate: str = "max"  # max | mean | first
@@ -261,6 +302,11 @@ class SearchRequest:
         
         if not 0.0 <= self.alpha <= 1.0:
             raise ValidationError(f"alpha must be between 0 and 1, got {self.alpha}")
+
+        if self.keyword_mode not in ("bm25", "grep"):
+            raise ValidationError(
+                f"keyword_mode must be 'bm25' or 'grep', got {self.keyword_mode!r}"
+            )
 
 
 @dataclass
@@ -336,6 +382,7 @@ class Collection:
         self._next_internal_id: int = 0
         self._raw_vectors: Dict[Union[str, int], Any] = {}  # doc_id -> vector (for snapshot)
         self._ef_search_override: Optional[int] = None  # deferred ef_search setting
+        self._deleted_internal_ids: set = set()  # internal ids tombstoned by delete()
     
     # ========================================================================
     # Storage Key Helpers
@@ -404,22 +451,43 @@ class Collection:
             self._vector_index.ef_search = ef_search
         # Store for deferred application (if index not yet created)
         self._ef_search_override = ef_search
-    
+
+    def optimize(self) -> int:
+        """Finalize the vector index for maximum recall.
+
+        Runs the engine's exact layer-0 rebuild (NN-descent + connectivity repair)
+        over the in-memory HNSW, lifting recall toward exact-kNN quality. Call once
+        after a bulk load. No-op if no vectors have been inserted yet (or above the
+        engine's exact-rebuild scale cap). Requires the bundled native engine
+        >= 2.0.11; raises RuntimeError on older bundles.
+
+        Returns the number of vectors whose layer-0 edges were rebuilt.
+        """
+        # After a reopen the HNSW may not be materialised yet; rebuild it first so
+        # optimize() works on a persisted collection too.
+        if self._vector_index is None or len(self._vector_index) == 0:
+            self._reload_index()
+        if self._vector_index is None:
+            return 0
+        return self._vector_index.optimize()
+
     def vector_search_exact(
         self,
         vector: List[float],
         k: int = 10,
+        include_vectors: bool = False,
     ) -> "SearchResults":
         """
         Exact brute-force vector search for perfect recall.
-        
+
         Computes distances to ALL vectors and returns the true k-nearest
         neighbors. Guarantees recall@k = 1.0 but is O(n) per query.
-        
+
         Args:
             vector: Query vector
             k: Number of results
-            
+            include_vectors: If True, results carry their stored embedding.
+
         Returns:
             SearchResults with perfect recall
         """
@@ -439,7 +507,7 @@ class Collection:
             result = SearchResult(
                 id=str(doc_id), score=similarity,
                 metadata=None,
-                vector=None,
+                vector=self._raw_vectors.get(doc_id) if include_vectors else None,
             )
             results.append(result)
         
@@ -450,18 +518,20 @@ class Collection:
         self,
         vector: List[float],
         k: int = 10,
+        include_vectors: bool = False,
     ) -> "SearchResults":
         """
         Exact brute-force vector search using f64 precision.
-        
+
         Same as vector_search_exact but computes distances in f64 to match
         ground truth computed with numpy f64 arithmetic. Eliminates f32
         tie-breaking mismatches at the k-th boundary.
-        
+
         Args:
             vector: Query vector
             k: Number of results
-            
+            include_vectors: If True, results carry their stored embedding.
+
         Returns:
             SearchResults with perfect precision against f64 ground truth
         """
@@ -481,7 +551,7 @@ class Collection:
             result = SearchResult(
                 id=str(doc_id), score=similarity,
                 metadata=None,
-                vector=None,
+                vector=self._raw_vectors.get(doc_id) if include_vectors else None,
             )
             results.append(result)
         
@@ -497,7 +567,24 @@ class Collection:
         self._id_to_internal[doc_id] = internal_id
         self._internal_to_id[internal_id] = doc_id
         return internal_id
-    
+
+    # NOTE on scoring (review Task 5): result scores use the cosine identity
+    # `max(0, 1 - distance)`. A metric-aware transform was attempted but reverted:
+    # the EMBEDDED FFI path is cosine-only, because `hnsw_new(dimension, M,
+    # ef_construction)` (vector.py) takes no metric and builds HnswConfig::default()
+    # (metric = Cosine), so CollectionConfig.metric is ignored in-process. Applying
+    # a Euclidean/dot transform to a cosine distance would mis-score, hence the
+    # revert.
+    #
+    # The ENGINE itself is metric-complete: HnswConfig.metric +
+    # VectorIndex::with_params(DistanceMetric, ...) exist, the distance kernels
+    # dispatch on metric (Cosine→cosine, Euclidean→l2, DotProduct→-dot), and the
+    # gRPC server path (SochDBClient) already honors all three (tested for L2/dot).
+    # So: non-cosine metrics work today via the server path; the embedded fix is
+    # thin plumbing — add a metric arg to the `hnsw_new` FFI (set config.metric
+    # before HnswIndex::new), rebuild the dylib, pass config.metric from Python,
+    # and make this transform metric-aware. Not implementing distance math.
+
     def insert(
         self,
         id: Union[str, int],
@@ -545,12 +632,13 @@ class Collection:
         with self._db.transaction() as txn:
             doc_data = {
                 "id": str(id),
-                "vector": vector,
                 "metadata": meta,
                 "content": content or meta.get("_content", ""),
                 "is_multi_vector": False,
             }
-            txn.put(self._vector_key(id), json.dumps(doc_data).encode())
+            if self._config.persist_vector_in_kv:
+                doc_data["vector"] = vector
+            txn.put(self._vector_key(id), _dumps_bytes(doc_data))
     
     def insert_batch(
         self,
@@ -613,7 +701,14 @@ class Collection:
         self._ensure_index(self._config.dimension)
         internal_ids = np.array([self._get_internal_id(doc[0]) for doc in documents], dtype=np.uint64)
         vectors_array = np.array([doc[1] for doc in documents], dtype=np.float32)
-        count = self._vector_index.insert_batch(internal_ids, vectors_array)
+        # Prefer the zero-allocation flat FFI path (hnsw_insert_batch_flat).
+        # vectors_array is already a C-contiguous float32 (N, D) array and
+        # internal_ids is C-contiguous uint64, so strict=False adds no copy but
+        # avoids the defensive re-copy the generic insert_batch always does.
+        try:
+            count = self._vector_index.insert_batch_fast(internal_ids, vectors_array, strict=False)
+        except AttributeError:
+            count = self._vector_index.insert_batch(internal_ids, vectors_array)
         for i, (doc_id, vector, metadata, content) in enumerate(documents):
             self._metadata_store[doc_id] = batch_metadatas[i]
             self._raw_vectors[doc_id] = vector  # keep for snapshot
@@ -625,12 +720,13 @@ class Collection:
                 meta = batch_metadatas[i]
                 doc_data = {
                     "id": str(doc_id),
-                    "vector": vector,
                     "metadata": meta,
                     "content": content or meta.get("_content", ""),
                     "is_multi_vector": False,
                 }
-                txn.put(self._vector_key(doc_id), json.dumps(doc_data).encode())
+                if self._config.persist_vector_in_kv:
+                    doc_data["vector"] = vector
+                txn.put(self._vector_key(doc_id), _dumps_bytes(doc_data))
 
         return count
     
@@ -765,7 +861,7 @@ class Collection:
                 "is_multi_vector": True,
             }
             key = self._vector_key(id)
-            txn.put(key, json.dumps(doc_data).encode())
+            txn.put(key, _dumps_bytes(doc_data))
     
     # ========================================================================
     # Search Operations (Task 10: One Search Surface)
@@ -797,7 +893,9 @@ class Collection:
             # Pure vector search
             return self._vector_search(request)
         else:
-            # Pure keyword search
+            # Pure keyword search (BM25 or grep)
+            if request.keyword_mode == "grep":
+                return self._grep_search(request)
             return self._keyword_search(request)
     
     def vector_search(
@@ -806,16 +904,20 @@ class Collection:
         k: int = 10,
         filter: Optional[Dict[str, Any]] = None,
         min_score: Optional[float] = None,
+        include_vectors: bool = False,
     ) -> SearchResults:
         """
         Convenience method for vector similarity search.
-        
+
         Args:
             vector: Query vector
             k: Number of results
             filter: Optional metadata filter
             min_score: Minimum similarity score
-            
+            include_vectors: If True, each result carries its stored embedding
+                (read from the in-memory index, no re-embedding). Needed for MMR
+                / relevance feedback without an extra embed pass.
+
         Returns:
             SearchResults
         """
@@ -824,6 +926,7 @@ class Collection:
             k=k,
             filter=filter,
             min_score=min_score,
+            include_vectors=include_vectors,
         )
         return self.search(request)
     
@@ -832,17 +935,19 @@ class Collection:
         query: str,
         k: int = 10,
         filter: Optional[Dict[str, Any]] = None,
+        include_vectors: bool = False,
     ) -> SearchResults:
         """
         Convenience method for keyword (BM25) search.
-        
+
         Requires hybrid search to be enabled on the collection.
-        
+
         Args:
             query: Text query
             k: Number of results
             filter: Optional metadata filter
-            
+            include_vectors: If True, results carry their stored embedding.
+
         Returns:
             SearchResults
         """
@@ -851,15 +956,53 @@ class Collection:
                 "Keyword search requires enable_hybrid_search=True in collection config",
                 remediation="Recreate collection with CollectionConfig(enable_hybrid_search=True)"
             )
-        
+
         request = SearchRequest(
             text_query=query,
             k=k,
             filter=filter,
             alpha=0.0,  # Pure keyword
+            include_vectors=include_vectors,
         )
         return self.search(request)
-    
+
+    def grep_search(
+        self,
+        query: str,
+        k: int = 10,
+        filter: Optional[Dict[str, Any]] = None,
+        include_vectors: bool = False,
+    ) -> SearchResults:
+        """
+        Convenience method for grep-style keyword search.
+
+        Unlike :meth:`keyword_search` (BM25 relevance ranking), this performs a
+        case-insensitive substring AND-match: a document matches only if *every*
+        whitespace-separated query term appears as a substring of its content or
+        string metadata. Results are ranked by total term-occurrence count.
+
+        This is a precision-oriented exact-match retriever (fast, no scoring
+        model). Use it as the keyword leg of a "grep + HNSW" hybrid via
+        ``hybrid_search(..., keyword_mode="grep")``.
+
+        Args:
+            query: Text query (all terms must appear)
+            k: Number of results
+            filter: Optional metadata filter
+
+        Returns:
+            SearchResults
+        """
+        request = SearchRequest(
+            text_query=query,
+            k=k,
+            filter=filter,
+            alpha=0.0,
+            keyword_mode="grep",
+            include_vectors=include_vectors,
+        )
+        return self.search(request)
+
     def hybrid_search(
         self,
         vector: List[float],
@@ -867,6 +1010,8 @@ class Collection:
         k: int = 10,
         alpha: float = 0.5,
         filter: Optional[Dict[str, Any]] = None,
+        keyword_mode: str = "bm25",
+        include_vectors: bool = False,
     ) -> SearchResults:
         """
         Convenience method for hybrid (vector + keyword) search.
@@ -879,6 +1024,9 @@ class Collection:
             k: Number of results
             alpha: Balance between vector (1.0) and keyword (0.0)
             filter: Optional metadata filter
+            keyword_mode: Keyword leg algorithm — "bm25" (relevance ranking) or
+                "grep" (case-insensitive substring AND-match). Combine with the
+                HNSW vector leg to get "BM25 + HNSW" or "grep + HNSW".
             
         Returns:
             SearchResults
@@ -889,6 +1037,8 @@ class Collection:
             k=k,
             alpha=alpha,
             filter=filter,
+            keyword_mode=keyword_mode,
+            include_vectors=include_vectors,
         )
         return self.search(request)
     
@@ -904,18 +1054,26 @@ class Collection:
         
         if request.vector is None:
             return SearchResults(results=[], total_count=0, query_time_ms=0.0)
-        
+
+        # Filtered search needs an adaptively-widened candidate pool; a fixed
+        # k*3 under-returns when the filter is selective. Route the in-memory
+        # path to the dedicated widening driver.
+        if request.filter:
+            if self._vector_index is not None and len(self._vector_index) > 0:
+                return self._search_in_memory_filtered(request, start_time)
+            if self._reload_index() > 0:
+                return self._search_in_memory_filtered(request, start_time)
+
         search_k = request.k * 3 if request.filter else request.k
-        
+
         # Primary path: in-memory HNSW (same session, fast)
         if self._vector_index is not None and len(self._vector_index) > 0:
             return self._search_in_memory(request, search_k, start_time)
-        
-        # Reload path: load vectors from snapshot into HNSW (fast batch insert)
-        if self._config.dimension is not None:
-            loaded = self._reload_vectors_from_snapshot()
-            if loaded > 0:
-                return self._search_in_memory(request, search_k, start_time)
+
+        # Reload path: rebuild HNSW from snapshot or KV store (after a reopen).
+        loaded = self._reload_index()
+        if loaded > 0:
+            return self._search_in_memory(request, search_k, start_time)
         
         # Fallback: try native Rust FFI search
         ffi_results = self._db.ffi_collection_search(
@@ -938,7 +1096,7 @@ class Collection:
                 result = SearchResult(
                     id=doc_id, score=score,
                     metadata=metadata if request.include_metadata else None,
-                    vector=None,
+                    vector=self._raw_vectors.get(doc_id) if request.include_vectors else None,
                 )
                 results.append(result)
                 if len(results) >= request.k:
@@ -952,13 +1110,21 @@ class Collection:
     def _search_in_memory(self, request: SearchRequest, search_k: int, start_time: float) -> SearchResults:
         """Search using the in-memory HNSW index."""
         import time
-        
-        raw_results = self._vector_index.search(request.vector, search_k)
-        
+
+        # Over-fetch to compensate for tombstoned nodes still living in the
+        # HNSW graph (deleted docs would otherwise consume top-k slots and make
+        # us under-return). Cheap when few deletes; bounded by the index size.
+        ndel = len(self._deleted_internal_ids)
+        fetch_k = min(search_k + ndel, len(self._vector_index)) if ndel else search_k
+        raw_results = self._ann_candidates(request.vector, fetch_k)
+
         results = []
+        seen = set()
         for internal_id, distance in raw_results:
+            if internal_id in self._deleted_internal_ids:
+                continue
             doc_id = self._internal_to_id.get(internal_id)
-            if doc_id is None:
+            if doc_id is None or doc_id in seen:
                 continue
             # Convert distance to similarity (higher = better)
             similarity = max(0.0, 1.0 - distance)
@@ -967,17 +1133,115 @@ class Collection:
             metadata = self._metadata_store.get(doc_id, {})
             if request.filter and not self._matches_filter(metadata, request.filter):
                 continue
+            seen.add(doc_id)
             result = SearchResult(
                 id=str(doc_id), score=similarity,
                 metadata=metadata if request.include_metadata else None,
-                vector=None,
+                vector=self._raw_vectors.get(doc_id) if request.include_vectors else None,
             )
             results.append(result)
             if len(results) >= request.k:
                 break
-        
+
         elapsed = (time.time() - start_time) * 1000
         return SearchResults(results=results, total_count=len(results), query_time_ms=elapsed)
+
+    def _search_in_memory_filtered(self, request: SearchRequest, start_time: float) -> SearchResults:
+        """Vector search with a metadata filter, adaptively widening the ANN
+        candidate pool until k survivors are found or the index is exhausted.
+
+        Fixes under-return: a fixed k*3 pool drops below k results when the
+        filter is selective. Widens geometrically with a latency cap, lifting
+        ef_search to match (and restoring it afterwards so later unfiltered
+        queries are not slowed).
+        """
+        import time
+
+        vi = self._vector_index
+        n_total = len(vi)
+        k = request.k
+        MAX_SEARCH_K = max(2000, k * 50)
+        EF_CEILING = 4000
+
+        try:
+            prev_ef = vi.ef_search
+        except Exception:
+            prev_ef = None
+
+        search_k = min(max(k * 4, 16), n_total) if n_total else k
+        prev_count = -1
+        best: list = []
+        try:
+            while True:
+                # The HNSW never returns more than ef_search neighbours; lift it.
+                if prev_ef is not None:
+                    desired = min(max(prev_ef, search_k), EF_CEILING)
+                    if desired > (prev_ef or 0):
+                        try:
+                            vi.ef_search = desired
+                        except Exception:
+                            pass
+                raw = self._ann_candidates(request.vector, search_k)
+                results = []
+                seen = set()
+                for internal_id, distance in raw:
+                    if internal_id in self._deleted_internal_ids:
+                        continue
+                    doc_id = self._internal_to_id.get(internal_id)
+                    if doc_id is None or doc_id in seen:
+                        continue
+                    similarity = max(0.0, 1.0 - distance)
+                    if request.min_score is not None and similarity < request.min_score:
+                        continue
+                    metadata = self._metadata_store.get(doc_id, {})
+                    if not self._matches_filter(metadata, request.filter):
+                        continue
+                    seen.add(doc_id)
+                    results.append(SearchResult(
+                        id=str(doc_id), score=similarity,
+                        metadata=metadata if request.include_metadata else None,
+                        vector=self._raw_vectors.get(doc_id) if request.include_vectors else None,
+                    ))
+                    if len(results) >= k:
+                        break
+                best = results
+                if len(results) >= k:
+                    break
+                if not n_total or search_k >= n_total or search_k >= MAX_SEARCH_K:
+                    break
+                if len(raw) <= prev_count:  # index returned no new candidates (ef ceiling)
+                    break
+                prev_count = len(raw)
+                search_k = min(search_k * 2, n_total, MAX_SEARCH_K)
+        finally:
+            # Restore ef_search so later unfiltered queries are not slowed.
+            if prev_ef is not None:
+                try:
+                    vi.ef_search = prev_ef
+                except Exception:
+                    pass
+
+        elapsed = (time.time() - start_time) * 1000
+        return SearchResults(results=best, total_count=len(best), query_time_ms=elapsed)
+
+    def _ann_candidates(self, vector, search_k: int):
+        """Fetch ANN candidates, size-gating to the faster HNSW path.
+
+        Above the Rust flat-scan threshold, search_fast (lock-light HNSW) is
+        faster than search() at identical recall; below it, search() uses a
+        perfect-recall brute-force scan that is faster, so keep it there.
+        Returns a list of (internal_id, distance).
+        """
+        vi = self._vector_index
+        n = len(vi)
+        dim = self._config.dimension or getattr(vi, "dimension", 0) or 128
+        flat_threshold = 10000 if dim <= 128 else (4000 if dim <= 384 else 1000)
+        if n > flat_threshold and hasattr(vi, "search_fast"):
+            try:
+                return vi.search_fast(vector, search_k)
+            except Exception:
+                return vi.search(vector, search_k)
+        return vi.search(vector, search_k)
     
     # ── Persistence helpers ──────────────────────────────────────────────
 
@@ -1079,6 +1343,79 @@ class Collection:
 
         return n
 
+    def _reload_vectors_from_kv(self) -> int:
+        """Rebuild the in-memory HNSW index from vectors persisted in the KV store.
+
+        Robust cross-session reload path used when no numpy snapshot exists.
+        ``insert``/``insert_batch`` write each document — including its vector
+        when ``persist_vector_in_kv`` is set (the default) — to the KV store in
+        the same transaction as the HNSW insert, so the KV store is an
+        always-current, crash-safe source of truth that, unlike the snapshot,
+        does NOT depend on ``close()`` ever being called. This is what makes a
+        ``persist_directory`` collection searchable again after a reopen.
+
+        Returns the number of vectors loaded (0 if none are recoverable, e.g.
+        the collection was created with ``persist_vector_in_kv=False``, in which
+        case the vectors live only in the snapshot).
+        """
+        import numpy as np
+
+        dim = self._config.dimension
+        prefix = self._vectors_prefix()
+        doc_ids = []
+        internal_ids = []
+        vectors = []
+        with self._db.transaction() as txn:
+            for _key, value in txn.scan_prefix(prefix):
+                try:
+                    doc = _loads(value)
+                except Exception:
+                    continue
+                vec = doc.get("vector")
+                # Skip records with no recoverable single vector: persist was
+                # disabled, or this is a multi-vector doc handled elsewhere.
+                if vec is None or doc.get("is_multi_vector"):
+                    continue
+                doc_id = doc.get("id")
+                if doc_id is None:
+                    continue
+                if dim is None:
+                    dim = len(vec)
+                    object.__setattr__(self._config, "dimension", dim)
+                if len(vec) != dim:
+                    continue
+                iid = self._get_internal_id(doc_id)
+                self._metadata_store[doc_id] = doc.get("metadata", {}) or {}
+                self._raw_vectors[doc_id] = vec
+                doc_ids.append(doc_id)
+                internal_ids.append(iid)
+                vectors.append(vec)
+
+        if not doc_ids:
+            return 0
+
+        self._ensure_index(dim)
+        ids_arr = np.asarray(internal_ids, dtype=np.uint64)
+        vecs_arr = np.asarray(vectors, dtype=np.float32)
+        try:
+            self._vector_index.insert_batch_fast(ids_arr, vecs_arr, strict=False)
+        except AttributeError:
+            self._vector_index.insert_batch(ids_arr, vecs_arr)
+        return len(doc_ids)
+
+    def _reload_index(self) -> int:
+        """Repopulate the in-memory HNSW after a reopen.
+
+        Tries the fast numpy snapshot first, then falls back to rebuilding from
+        the KV store. The KV fallback is what keeps ``persist_directory``
+        collections searchable across sessions; the snapshot is only an
+        opportunistic accelerator that may be absent.
+        """
+        loaded = self._reload_vectors_from_snapshot()
+        if loaded > 0:
+            return loaded
+        return self._reload_vectors_from_kv()
+
     def _matches_filter(self, metadata: Dict[str, Any], filter_dict: Dict[str, Any]) -> bool:
         """Check if metadata matches filter criteria."""
         for key, value in filter_dict.items():
@@ -1131,7 +1468,7 @@ class Collection:
                     id=r["id"],
                     score=r["score"],
                     metadata=r.get("metadata") if request.include_metadata else None,
-                    vector=None,
+                    vector=self._raw_vectors.get(r["id"]) if request.include_vectors else None,
                 )
                 results.append(result)
             
@@ -1247,7 +1584,180 @@ class Collection:
             query_time_ms=query_time_ms,
             keyword_results=len(results),
         )
-    
+
+    def _grep_search(self, request: SearchRequest) -> SearchResults:
+        """Internal grep-style keyword search.
+
+        Case-insensitive substring AND-match: a document is a hit only if every
+        whitespace-separated query term appears as a substring of the combined
+        searchable text (content + string metadata values). Results are ranked
+        by the total number of term occurrences (a simple, model-free signal).
+
+        Unlike :meth:`_keyword_search`, there is no IDF/BM25 weighting and no
+        stopword removal — this is an exact-match retriever optimised for
+        precision and predictability.
+        """
+        import time
+
+        start_time = time.time()
+
+        if not request.text_query:
+            return SearchResults(results=[], total_count=0, query_time_ms=0.0)
+
+        terms = [t for t in request.text_query.lower().split() if t]
+        if not terms:
+            return SearchResults(results=[], total_count=0, query_time_ms=0.0)
+
+        # --- Primary path: scan the in-memory metadata store -----------------
+        # The collection already keeps every document's content + metadata in
+        # `self._metadata_store` (content lives under the injected `_content`
+        # key). That is everything grep needs — and crucially it holds NO vector
+        # payload, so we avoid the real bottleneck: pulling all stored documents
+        # (each embedding its full vector) across the FFI boundary and JSON-
+        # parsing them on every query. This makes grep a pure in-process dict
+        # scan over small text, mirroring how vector search prefers the
+        # in-memory HNSW before touching storage.
+        if not self._metadata_store and self._config.dimension is not None:
+            # Same lazy-rebuild trigger used by vector search: repopulate the
+            # in-memory maps (incl. metadata/content) from snapshot or KV store.
+            self._reload_index()
+
+        if self._metadata_store:
+            return self._grep_search_in_memory(request, terms, start_time)
+
+        # --- Fallback path: scan the KV store --------------------------------
+        # Reached only when nothing is loaded in memory (e.g. a freshly reopened
+        # collection with no snapshot). Uses a raw-bytes prefilter + deferred
+        # parse to limit the cost of reading full doc payloads.
+        return self._grep_search_kv(request, terms, start_time)
+
+    def _grep_search_in_memory(
+        self, request: SearchRequest, terms: List[str], start_time: float
+    ) -> SearchResults:
+        """grep over the in-memory metadata/content store (no FFI, no parse)."""
+        import time
+
+        has_filter = request.filter is not None
+        scored = []  # (score, doc_id, metadata)
+        for doc_id, meta in self._metadata_store.items():
+            # Build the searchable text from string metadata values (this
+            # includes the injected `_content` field when content was supplied).
+            parts = [v for v in meta.values() if isinstance(v, str)]
+            if not parts:
+                continue
+            haystack = " ".join(parts).lower()
+
+            if not all(term in haystack for term in terms):
+                continue
+            if has_filter and not self._matches_filter(meta, request.filter):
+                continue
+
+            score = float(sum(haystack.count(term) for term in terms))
+            scored.append((score, doc_id, meta))
+
+        scored.sort(key=lambda x: x[0], reverse=True)
+
+        results = []
+        for score, doc_id, meta in scored[: request.k]:
+            results.append(SearchResult(
+                id=str(doc_id),
+                score=score,
+                metadata=meta if request.include_metadata else None,
+                vector=self._raw_vectors.get(doc_id) if request.include_vectors else None,
+            ))
+
+        query_time_ms = (time.time() - start_time) * 1000
+        return SearchResults(
+            results=results,
+            total_count=len(scored),
+            query_time_ms=query_time_ms,
+            keyword_results=len(results),
+        )
+
+    def _grep_search_kv(
+        self, request: SearchRequest, terms: List[str], start_time: float
+    ) -> SearchResults:
+        """grep fallback that scans the KV store when nothing is in memory."""
+        import time
+
+        # --- Fast path: rank on raw bytes, defer JSON parsing to top-k -------
+        # Each stored doc embeds its full vector, so json.loads() is by far the
+        # dominant cost (the vector payload dwarfs the text). Two optimisations:
+        #
+        #   1. Prefilter on the lowercased raw bytes. grep is a substring
+        #      AND-match, so a term absent from the raw bytes cannot match the
+        #      parsed text either. ASCII query terms (the common case) get a
+        #      sound prefilter with no false negatives; non-ASCII terms bypass it
+        #      and are validated after parsing.
+        #   2. Score candidates from the raw bytes too, then sort and parse ONLY
+        #      the documents we actually return. We never parse the long tail of
+        #      matches that fall outside the top-k, turning ~O(matches) parses
+        #      into ~O(k).
+        prefilter = [t.encode("utf-8") for t in terms if t.isascii()]
+
+        prefix = self._vectors_prefix()
+        has_filter = request.filter is not None
+
+        # Collect (raw_score, value_bytes) candidates without parsing.
+        candidates = []
+        with self._db.transaction() as txn:
+            for _key, value in txn.scan_prefix(prefix):
+                low = value.lower()
+                # Cheap necessary-condition check; skips the vast majority.
+                if not all(tb in low for tb in prefilter):
+                    continue
+                # Approximate occurrence score straight off the raw bytes. This
+                # can include JSON keys/structure but is a strong, cheap proxy
+                # for ranking; the exact score is recomputed for returned docs.
+                raw_score = sum(low.count(tb) for tb in prefilter)
+                candidates.append((raw_score, value))
+
+        # Best candidates first, then parse lazily until we have k results.
+        candidates.sort(key=lambda c: c[0], reverse=True)
+
+        results = []
+        for _raw_score, value in candidates:
+            if len(results) >= request.k:
+                break
+
+            doc = _loads(value)
+            metadata = doc.get("metadata", {}) or {}
+
+            # Build the searchable text (content + string metadata values).
+            text_fields = [doc.get("content", "") or ""]
+            for v in metadata.values():
+                if isinstance(v, str):
+                    text_fields.append(v)
+            haystack = " ".join(text_fields).lower()
+
+            # Authoritative AND-match on the real text fields only.
+            if not all(term in haystack for term in terms):
+                continue
+
+            if has_filter and not self._matches_filter(metadata, request.filter):
+                continue
+
+            # Exact occurrence score over the text fields (model-free ranking).
+            score = float(sum(haystack.count(term) for term in terms))
+            results.append(SearchResult(
+                id=doc["id"],
+                score=score,
+                metadata=doc.get("metadata") if request.include_metadata else None,
+                vector=doc.get("vector") if request.include_vectors else None,
+            ))
+
+        # Re-sort the returned page by exact score (raw-byte order is approximate).
+        results.sort(key=lambda r: r.score, reverse=True)
+
+        query_time_ms = (time.time() - start_time) * 1000
+
+        return SearchResults(
+            results=results,
+            total_count=len(candidates),
+            query_time_ms=query_time_ms,
+            keyword_results=len(results),
+        )
+
     def _hybrid_search(self, request: SearchRequest) -> SearchResults:
         """Internal hybrid search using RRF (Reciprocal Rank Fusion)."""
         import time
@@ -1256,7 +1766,10 @@ class Collection:
         
         # Get vector and keyword results separately
         vector_results = self._vector_search(request)
-        keyword_results = self._keyword_search(request)
+        if request.keyword_mode == "grep":
+            keyword_results = self._grep_search(request)
+        else:
+            keyword_results = self._keyword_search(request)
         
         # RRF fusion
         rrf_k = request.rrf_k
@@ -1317,15 +1830,33 @@ class Collection:
     def delete(self, id: Union[str, int]) -> bool:
         """
         Delete a document by ID.
-        
-        Uses tombstone-based logical deletion. The vector remains in the
-        index but won't be returned in search results.
+
+        Removes the document from the KV store AND evicts it from the
+        in-memory HNSW index state so it is no longer returned by vector
+        search. (Previously only the KV key was tombstoned, so the vector
+        remained searchable and surfaced stale content.)
         """
         key = self._vector_key(id)
         with self._db.transaction() as txn:
             if txn.get(key) is None:
                 return False
             txn.delete(key)
+        # Evict from in-memory state so vector search stops returning it.
+        iid = self._id_to_internal.get(id)
+        if iid is not None:
+            self._deleted_internal_ids.add(iid)
+            # Tombstone in the Rust HNSW too, if the loaded dylib supports it
+            # (no-op on older dylibs; the Python maps already fix the session).
+            remove = getattr(self._vector_index, "remove", None)
+            if remove is not None:
+                try:
+                    remove(iid)
+                except Exception:
+                    pass
+            self._internal_to_id.pop(iid, None)
+            self._id_to_internal.pop(id, None)
+        self._metadata_store.pop(id, None)
+        self._raw_vectors.pop(id, None)
         return True
     
     def count(self) -> int:
